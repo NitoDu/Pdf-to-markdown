@@ -11,25 +11,32 @@
   h1 { font-size: 1.4rem; }
   button { font-size: 1rem; padding: 12px 16px; margin: 8px 0; width: 100%; border: 0; border-radius: 8px; background: #2c3e50; color: #fff; }
   button:disabled { background: #999; }
+  button[hidden] { display: none; }
   label { display: block; margin: 12px 0 4px; }
   #status { margin: 10px 0; white-space: pre-wrap; min-height: 1.5em; }
-  #preview { width: 100%; height: 240px; font-family: monospace; font-size: 0.85rem; box-sizing: border-box; }
+  #log { white-space: pre-wrap; }
+  #preview { width: 100%; height: 200px; font-family: monospace; font-size: 0.85rem; box-sizing: border-box; }
   .note { font-size: 0.85rem; color: #555; }
 </style>
 </head>
 <body>
 <h1>PDF and EPUB to Markdown</h1>
-<p class="note">Version 1.4 · Everything happens on your device. Your files are never uploaded anywhere.</p>
+<p class="note">Version 1.5 · Everything happens on your device. Your files are never uploaded anywhere.</p>
 
-<label for="file">1. Choose a PDF or EPUB book</label>
-<input type="file" id="file" accept=".pdf,.epub,application/pdf,application/epub+zip">
+<label for="file">1. Choose one or many PDF or EPUB books</label>
+<input type="file" id="file" multiple accept=".pdf,.epub,application/pdf,application/epub+zip">
+<div id="picked" class="note"></div>
 
 <label><input type="checkbox" id="stripHeaders" checked> Remove repeated headers and page numbers (PDF only)</label>
 
-<button id="convert" disabled>2. Convert</button>
+<button id="folder" hidden>Choose save folder (computer only)</button>
+<div id="folderName" class="note"></div>
+
+<button id="convert" disabled>2. Convert and save</button>
+<p class="note">Each book is saved as soon as it is converted. If one file fails, the rest keep going.</p>
 <div id="status"></div>
-<textarea id="preview" readonly placeholder="A preview of the result appears here."></textarea>
-<button id="save" disabled>3. Save .md file</button>
+<div id="log" class="note"></div>
+<textarea id="preview" readonly placeholder="A preview of the last converted book appears here."></textarea>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
@@ -38,69 +45,92 @@
 const $ = id => document.getElementById(id);
 pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 
-let markdown = "";
-let baseName = "book";
+let files = [];
+let folderHandle = null; // chosen save folder (desktop Chrome only, forgotten on reload)
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+if (window.showDirectoryPicker) $("folder").hidden = false;
 
 $("file").addEventListener("change", e => {
-  const f = e.target.files[0];
-  if (!f) return;
-  baseName = f.name.replace(/\.(pdf|epub)$/i, "");
-  $("convert").disabled = false;
-  $("save").disabled = true;
-  $("status").textContent = "Selected: " + f.name;
+  files = [...e.target.files];
+  $("convert").disabled = files.length === 0;
+  $("picked").textContent = files.length ? files.length + " file(s) selected" : "";
+  $("status").textContent = "";
+  $("log").textContent = "";
+});
+
+$("folder").addEventListener("click", async () => {
+  try {
+    folderHandle = await showDirectoryPicker({ mode: "readwrite" });
+    $("folderName").textContent = "Saving to folder: " + folderHandle.name;
+  } catch (err) {
+    if (err.name !== "AbortError") $("status").textContent = "Folder error: " + err.message;
+  }
 });
 
 $("convert").addEventListener("click", async () => {
-  const f = $("file").files[0];
-  if (!f) return;
+  if (!files.length) return;
+  const list = files.slice();
+  const stripHeaders = $("stripHeaders").checked;
+  const ok = [];
+  const failed = [];
+
   $("convert").disabled = true;
-  $("save").disabled = true;
-  try {
-    const buf = await f.arrayBuffer();
-    const isEpub = /\.epub$/i.test(f.name) || f.type === "application/epub+zip";
-    const progress = s => $("status").textContent = s;
-    markdown = isEpub
-      ? await epubToMd(buf, progress)
-      : await pdfToMd(buf, $("stripHeaders").checked, progress);
-    $("preview").value = markdown.length > 5000
-      ? markdown.slice(0, 5000) + "\n\n...(preview shortened, the full file is saved)..."
-      : markdown;
-    $("status").textContent = "Done. " + markdown.length.toLocaleString() + " characters.";
-    $("save").disabled = false;
-  } catch (err) {
-    $("status").textContent = "Error: " + err.message;
+  $("file").disabled = true;
+  $("log").textContent = "";
+
+  // Keep the tablet screen awake during long batches, where supported
+  let lock = null;
+  try { lock = await navigator.wakeLock.request("screen"); } catch (_) {}
+
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    const label = "Book " + (i + 1) + " of " + list.length + ": " + f.name;
+    const progress = s => $("status").textContent = label + "\n" + s;
+    try {
+      const buf = await f.arrayBuffer();
+      const isEpub = /\.epub$/i.test(f.name) || f.type === "application/epub+zip";
+      const md = isEpub
+        ? await epubToMd(buf, progress)
+        : await pdfToMd(buf, stripHeaders, progress);
+      if (!md.trim()) throw new Error("no text found (scanned book?)");
+      progress("Saving...");
+      await saveMd(f.name.replace(/\.(pdf|epub)$/i, "") + ".md", md);
+      ok.push(f.name);
+      $("preview").value = md.length > 5000
+        ? md.slice(0, 5000) + "\n\n...(preview shortened, the full file is saved)..."
+        : md;
+    } catch (err) {
+      failed.push(f.name + " (" + err.message + ")");
+    }
+    $("log").textContent = "Saved: " + ok.length + "   Failed: " + failed.length;
+    await new Promise(r => setTimeout(r, 300)); // small pause so the browser can keep up
   }
+
+  if (lock) lock.release();
+  $("status").textContent = "Finished. Saved " + ok.length + " of " + list.length + " books.";
+  if (failed.length) $("log").textContent += "\n\nCould not convert:\n" + failed.join("\n");
   $("convert").disabled = false;
+  $("file").disabled = false;
 });
 
-$("save").addEventListener("click", async () => {
-  const name = baseName + ".md";
-  const blob = new Blob([markdown], { type: "text/markdown" });
-  try {
-    // Ubuntu / desktop Chrome: a "Save as" window where you choose the folder
-    if (window.showSaveFilePicker) {
-      const handle = await showSaveFilePicker({
-        suggestedName: name,
-        types: [{ description: "Markdown", accept: { "text/markdown": [".md"] } }]
-      });
-      const writable = await handle.createWritable();
-      await writable.write(blob);
-      await writable.close();
-      $("status").textContent = "Saved.";
-      return;
-    }
-    // Android and other browsers: normal download. Chrome saves it to Downloads,
-    // or asks where to save if "Ask where to save each file" is turned on.
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = name;
-    a.click();
-  } catch (err) {
-    if (err.name !== "AbortError") $("status").textContent = "Save failed: " + err.message;
+// Saves into the chosen folder if there is one, otherwise a normal browser download
+async function saveMd(name, text) {
+  const blob = new Blob([text], { type: "text/markdown" });
+  if (folderHandle) {
+    const handle = await folderHandle.getFileHandle(name, { create: true });
+    const writable = await handle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    return;
   }
-});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  await new Promise(r => setTimeout(r, 700)); // Android Chrome needs a gap between downloads
+}
 
 /* ---------- PDF ---------- */
 
@@ -113,6 +143,7 @@ async function pdfToMd(buf, stripHeaders, progress) {
     const content = await page.getTextContent();
     pages.push(linesFromItems(content.items));
   }
+  await pdf.destroy(); // free memory before the next book
 
   // Typical body text size = median font size in the book
   const sizes = pages.flat().map(l => l.size).sort((a, b) => a - b);

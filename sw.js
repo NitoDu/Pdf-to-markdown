@@ -1,4 +1,4 @@
-const CACHE = "md-converter-v6";
+const CACHE = "md-converter-v7";
 
 self.addEventListener("install", event => {
   event.waitUntil(
